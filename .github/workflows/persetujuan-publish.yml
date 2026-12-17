@@ -1,0 +1,91 @@
+name: Persetujuan Publish
+on:
+  schedule:
+    - cron: "0 1 * * *"   # 08.00 WIB
+  workflow_dispatch:
+permissions: {}
+concurrency: persetujuan-publish
+jobs:
+  cek:
+    runs-on: ubuntu-latest
+    outputs:
+      ids: ${{ steps.draf.outputs.ids }}
+    steps:
+      - id: draf
+        env:
+          TOKEN: ${{ secrets.GUMROAD_ACCESS_TOKEN }}
+        run: |
+          set -euo pipefail
+          res=$(curl -fsS -G https://api.gumroad.com/v2/products --data-urlencode "access_token=$TOKEN")
+          ids=$(echo "$res" | jq -c '[.products[] | select(.published == false and (.name | startswith("[SIAP]"))) | .id]')
+          echo "ids=$ids" >> "$GITHUB_OUTPUT"
+  publish:
+    needs: cek
+    if: needs.cek.outputs.ids != '[]'
+    runs-on: ubuntu-latest
+    environment: persetujuan-owner
+    strategy:
+      fail-fast: false
+      matrix:
+        id: ${{ fromJSON(needs.cek.outputs.ids) }}
+    steps:
+      - env:
+          TOKEN: ${{ secrets.GUMROAD_ACCESS_TOKEN }}
+          ID: ${{ matrix.id }}
+          TPL: ${{ vars.TEMPLATE_PRODUCT_ID }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys, urllib.request, urllib.parse
+          API = os.environ.get("API", "https://api.gumroad.com/v2")
+          TOKEN, ID, TPL = os.environ["TOKEN"], os.environ["ID"], os.environ["TPL"]
+
+          def call(method, path, body=None):
+              url = API + "/products/" + urllib.parse.quote(path, safe="/=")
+              url += "?" + urllib.parse.urlencode({"access_token": TOKEN})
+              data = None if body is None else json.dumps(body).encode()
+              req = urllib.request.Request(url, data=data, method=method, headers={"Content-Type": "application/json"})
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  out = json.load(r)
+              if not out.get("success"):
+                  sys.exit("GAGAL: " + method + " " + path)
+              return out
+
+          def find(x):
+              if isinstance(x, dict):
+                  if "license" in str(x.get("type", "")).lower():
+                      return x
+                  x = list(x.values())
+              if isinstance(x, list):
+                  for v in x:
+                      hit = find(v)
+                      if hit:
+                          return hit
+
+          tpl = call("GET", TPL)["product"].get("rich_content") or []
+          block = find(tpl)
+          if not block:
+              sys.exit("GAGAL: blok License Key tidak ditemukan di produk contoh")
+          product = call("GET", ID)["product"]
+          pages = product.get("rich_content") or []
+          if not find(pages):
+              if not pages:
+                  sys.exit("GAGAL: produk belum punya halaman Content")
+              body = pages[0].get("description")
+              nodes = body.get("content") if isinstance(body, dict) else body
+              if not isinstance(nodes, list):
+                  sys.exit("GAGAL: format halaman tidak dikenal")
+              new = json.loads(json.dumps(block))
+              new.get("attrs", {}).pop("id", None)
+              before = len(nodes)
+              nodes.append(new)
+              call("PUT", ID, {"rich_content": pages})
+              after = call("GET", ID)["product"].get("rich_content") or []
+              saved = after[0].get("description") if after else None
+              saved = saved.get("content") if isinstance(saved, dict) else saved
+              if not find(after) or len(after) != len(pages) or len(saved or []) < before + 1:
+                  sys.exit("GAGAL: verifikasi License Key setelah disimpan")
+          call("PUT", ID + "/enable")
+          name = product["name"].removeprefix("[SIAP] ")
+          call("PUT", ID, {"name": name})
+          print("Terbit:", ID)
+          PY
